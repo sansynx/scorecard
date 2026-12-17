@@ -1036,3 +1036,54 @@ func TestIsPackagingWorkflow(t *testing.T) {
 		})
 	}
 }
+
+func TestNPMTrustedPublishing(t *testing.T) {
+	t.Parallel()
+
+	const workflow = `on: push
+permissions:
+  id-token: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm stage publish
+`
+	for _, tt := range []struct {
+		name    string
+		replace string
+		with    string
+		want    bool
+	}{
+		{"inherited permission", "", "", true},
+		{"job permission", "permissions:\n  id-token: write\njobs:\n  release:", "jobs:\n  release:\n    permissions: {id-token: write}", true},
+		{"multiline publish", "npm stage publish", "|\n          npm ci\n          npm publish --provenance", true},
+		{"no permission", "id-token: write", "contents: read", false},
+		{"job overrides permissions", "runs-on:", "permissions: {contents: read}\n    runs-on:", false},
+		{"other registry", "node-version: 24", "registry-url: https://npm.pkg.github.com", false},
+		{"other job", "      - run:", "  other:\n    runs-on: ubuntu-latest\n    steps:\n      - run:", false},
+		{"no setup", "actions/setup-node", "actions/checkout", false},
+		{"no permissions", "permissions:\n  id-token: write", "", false},
+		{"explicit registry flag", "npm stage publish", "npm publish --registry=https://npm.pkg.github.com", false},
+		{"release helper", "npm stage publish", "npm exec release-manager --publish", false},
+		{"script", "npm stage publish", "npm run publish", false},
+		{"dry run", "npm stage publish", "npm publish --dry-run", false},
+		{"logged command", "npm stage publish", "echo npm publish", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			content := strings.Replace(workflow, tt.replace, tt.with, 1)
+			wf, errs := ghworkflow.Parse([]byte(content))
+			if wf == nil || len(errs) != 0 {
+				t.Fatalf("cannot parse workflow: %v", errs)
+			}
+			_, got := IsPackagingWorkflow(wf, ".github/workflows/release.yml")
+			if got != tt.want {
+				t.Errorf("IsPackagingWorkflow() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

@@ -360,14 +360,7 @@ func AnyJobsMatch(workflow *ghworkflow.Workflow, jobMatchers []JobMatcher, fp st
 				continue
 			}
 
-			return JobMatchResult{
-				File: checker.File{
-					Path:   fp,
-					Type:   finding.FileTypeSource,
-					Offset: GetLineNumber(job.Pos),
-				},
-				Msg: fmt.Sprintf("%v: %v", matcher.LogText, fp),
-			}, true
+			return matchedJob(job, fp, matcher.LogText), true
 		}
 	}
 
@@ -379,6 +372,17 @@ func AnyJobsMatch(workflow *ghworkflow.Workflow, jobMatchers []JobMatcher, fp st
 		},
 		Msg: fmt.Sprintf("%v: %v", logMsgNoMatch, fp),
 	}, false
+}
+
+func matchedJob(job *ghworkflow.Job, fp, logText string) JobMatchResult {
+	return JobMatchResult{
+		File: checker.File{
+			Path:   fp,
+			Type:   finding.FileTypeSource,
+			Offset: GetLineNumber(job.Pos),
+		},
+		Msg: fmt.Sprintf("%v: %v", logText, fp),
+	}
 }
 
 // matches returns true if the job matches the job matcher.
@@ -613,5 +617,53 @@ func IsPackagingWorkflow(workflow *ghworkflow.Workflow, fp string) (JobMatchResu
 		},
 	}
 
-	return AnyJobsMatch(workflow, jobMatchers, fp, "not a publishing workflow")
+	result, ok := AnyJobsMatch(workflow, jobMatchers, fp, "not a publishing workflow")
+	if ok {
+		return result, true
+	}
+	for _, job := range workflow.Jobs {
+		if npmTrustedPublishing(job, workflow.Permissions) {
+			return matchedJob(job, fp, "candidate node publishing workflow using npm"), true
+		}
+	}
+	return result, false
+}
+
+// npm trusted publishing can use the default registry without configuring a token in setup-node.
+func npmTrustedPublishing(job *ghworkflow.Job, permissions *ghworkflow.Permissions) bool {
+	if job.Permissions != nil {
+		permissions = job.Permissions
+	}
+	if permissions == nil {
+		return false
+	}
+	token := permissions.Scopes["id-token"]
+	if token == nil || token.Value == nil || token.Value.Value != "write" {
+		return false
+	}
+
+	defaultRegistry := false
+	for _, step := range job.Steps {
+		if stepsMatch(&JobMatcherStep{Uses: "actions/setup-node"}, step) {
+			_, configured := getWith(step)["registry-url"]
+			defaultRegistry = !configured
+		}
+		if run := getRun(step); defaultRegistry && run != nil && runsNPMPublish(run.Value) {
+			return true
+		}
+	}
+	return false
+}
+
+func runsNPMPublish(script string) bool {
+	for line := range strings.SplitSeq(script, "\n") {
+		args := strings.Fields(line)
+		if len(args) < 2 || args[0] != "npm" || strings.Contains(line, "--dry-run") || strings.Contains(line, "--registry") {
+			continue
+		}
+		if args[1] == "publish" || (args[1] == "stage" && len(args) > 2 && args[2] == "publish") {
+			return true
+		}
+	}
+	return false
 }
